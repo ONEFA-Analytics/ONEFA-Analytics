@@ -1,4 +1,7 @@
 import csv
+from subprocess import CompletedProcess
+
+import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from scoreboard_ocr import Frame, Profile, SourceIdentity, process
@@ -34,8 +37,6 @@ def test_real_clock_timeline(tmp_path):
 
 
 def test_failure_releases_new_outputs_and_preserves_existing_file(tmp_path):
-    import pytest
-
     existing = tmp_path / "intervalos_revision.csv"
     existing.write_text("existing")
     with pytest.raises(FileExistsError):
@@ -46,7 +47,6 @@ def test_failure_releases_new_outputs_and_preserves_existing_file(tmp_path):
 
 def test_sampling_on_media_times_with_short_stop_threshold(tmp_path, monkeypatch):
     # Substitute only the external OCR executable. This case tests timing and CSVs.
-    from subprocess import CompletedProcess
     monkeypatch.setattr("subprocess.run", lambda *a, **kw: CompletedProcess([], 0, b"05:00\n"))
     image = Image.new("L", (8, 8))
     frames = (Frame(100 + i / 4, 100 + (i + 1) / 4, image) for i in range(6))
@@ -58,3 +58,19 @@ def test_sampling_on_media_times_with_short_stop_threshold(tmp_path, monkeypatch
     assert [float(row["video_time_s"]) for row in rows] == [100, 100.5, 101]
     assert [row["game_clock_state"] for row in rows] == ["unknown", "unknown", "stopped"]
     assert all(row["scoreboard_visible"] == row["down"] == row["ocr_confidence"] == "" for row in rows)
+
+
+def test_sampling_does_not_repeat_a_tick_at_fractional_source_times(tmp_path, monkeypatch):
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: CompletedProcess([], 0, b"05:00\n"))
+    image = Image.new("L", (8, 8))
+    box = (0, 0, 8, 8)
+    timestamps = [100.0, 100.55, 100.6, 100.65, 100.8, 100.85]
+    frames = (Frame(start, end, image, True) for start, end in zip(timestamps, timestamps[1:]))
+
+    result = process(frames, SourceIdentity("m", "v", "url", "Test"),
+                     Profile("test-v1", image.size, box, box, fps=5), tmp_path)
+
+    with (tmp_path / "ocr_frames.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [float(row["video_time_s"]) for row in rows] == [100.0, 100.55, 100.6, 100.8]
+    assert result.end_s == 100.85

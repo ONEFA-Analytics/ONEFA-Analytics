@@ -1,14 +1,15 @@
 """Read a fixed scoreboard from a sequence of timed Pillow images."""
+
 import csv
 import io
 import math
 import re
 import subprocess
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
-from typing import TextIO
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TextIO
 
 from PIL import Image
 
@@ -47,7 +48,7 @@ class Profile:
     fps: float = 2
     stop_after_s: float = 1.5
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         outer = (0, 0, *self.geometry)
         for box in (self.scoreboard, self.game_clock):
             if not (outer[0] <= box[0] < box[2] <= outer[2] and
@@ -63,6 +64,12 @@ class Result:
     status: str
     start_s: float | None
     end_s: float | None
+    resolution: tuple[int, int] | None = None
+    reason: str | None = None
+
+
+class _SourceError(Exception):
+    """A source could not supply the full requested media."""
 
 
 def _read(image: Image.Image) -> str:
@@ -108,33 +115,96 @@ class _Clock:
         return self.state
 
 
-def process(source: Iterable[Frame], identity: SourceIdentity, profile: Profile, destination: Path) -> Result:
-    """Process contiguous [start_s, end_s) frames. Input and engine errors raise."""
+def process(
+    source: Iterable[Frame] | str,
+    identity: SourceIdentity,
+    profile: Profile,
+    destination: Path,
+    *,
+    preview_s: float | None = None,
+) -> Result:
+    """Process in-memory frames or a YouTube URL and write both CSVs."""
+    remote = None
+    if isinstance(source, str):
+        from .youtube import YouTubeSource
+
+        remote = YouTubeSource(source, profile.geometry, preview_s)
+        identity = SourceIdentity(identity.match_id, remote.video_id, remote.url, identity.broadcast)
+        source = remote
+    elif preview_s is not None:
+        raise ValueError("preview_s requires a YouTube URL")
+
     destination.mkdir(parents=True, exist_ok=True)
     common = dict(asdict(identity), profile_id=profile.profile_id)
     start = end = None
     next_sample = 0.0
     clock = _Clock()
-    interval: dict | None = None
+    interval: dict[str, str | float] | None = None
+    failure = None
+
+    def acquired() -> Generator[Frame, None, None]:
+        nonlocal failure
+        try:
+            yield from source
+        except _SourceError as exc:
+            failure = str(exc)
+
     with (_output(destination / "ocr_frames.csv") as frames,
-          _output(destination / "intervalos_revision.csv") as intervals):
+          _output(destination / "intervalos_revision.csv") as intervals,
+          closing(acquired()) as source_frames):
         observations = csv.DictWriter(frames, FRAMES)
         segments = csv.DictWriter(intervals, INTERVALS)
         observations.writeheader()
         segments.writeheader()
-        for frame in source:
+
+        def close_interval(boundary: float) -> None:
+            nonlocal interval
+            if interval is not None:
+                segments.writerow(dict(interval, end_s=boundary))
+                interval = None
+
+        def mark(
+            t: float, visible: str, state: str, reason: str, reading: str | None = None
+        ) -> None:
+            nonlocal interval
+            if interval is None or (interval["game_clock_state"], interval["scoreboard_visible"]) != (state, visible):
+                close_interval(t)
+                interval = dict(
+                    common, start_s=t, scoreboard_visible=visible, game_clock_state=state,
+                    classification="insufficient_info" if state == "unknown" else "clock_interval",
+                    reason=reason,
+                )
+            if reading is not None:
+                interval.setdefault("game_clock_start", reading)
+                interval["game_clock_end"] = reading
+
+        for frame in source_frames:
             t = frame.start_s
             if (not math.isfinite(t) or not math.isfinite(frame.end_s) or
-                    not 0 <= t < frame.end_s or (end is not None and t != end)):
-                raise ValueError("Expected consecutive finite media timestamps")
+                    not 0 <= t < frame.end_s or (end is not None and t < end)):
+                raise ValueError("Expected non-overlapping finite media timestamps")
             if frame.image.size != profile.geometry:
                 raise ValueError("Frame does not match profile geometry")
             if start is None:
-                start = next_sample = t
+                start = 0.0 if remote is not None else t
+                end = start
+            if end is not None and t > end:
+                # Leave the gap separate even when its neighboring frame is unknown.
+                close_interval(end)
+                segments.writerow(dict(
+                    common, start_s=end, end_s=t, game_clock_state="unknown",
+                    classification="insufficient_info", reason="source discontinuity",
+                ))
+                clock = _Clock()
+                next_sample = t
             end = frame.end_s
             if t < next_sample:
                 continue
-            next_sample = start + (math.floor((t - start) * profile.fps) + 1) / profile.fps
+            next_tick = math.floor((t - start) * profile.fps) + 1
+            next_sample = start + next_tick / profile.fps
+            # Subtracting a nonzero media start can round an exact tick down.
+            if next_sample <= t:
+                next_sample = start + (next_tick + 1) / profile.fps
             visible = {True: "true", False: "false", None: ""}[frame.scoreboard_visible]
             raw = "" if frame.scoreboard_visible is False else _read(frame.image.crop(profile.game_clock))
             match = re.fullmatch(r"([0-9]{1,2}):([0-5][0-9])", raw)
@@ -143,17 +213,18 @@ def process(source: Iterable[Frame], identity: SourceIdentity, profile: Profile,
             observations.writerow(dict(common, video_time_s=t, scoreboard_visible=visible,
                                        game_clock_raw=raw, game_clock_s=seconds,
                                        game_clock_valid=str(seconds is not None).lower(), game_clock_state=state))
-            if interval is None or (interval["game_clock_state"], interval["scoreboard_visible"]) != (state, visible):
-                if interval is not None:
-                    segments.writerow(dict(interval, end_s=t))
-                interval = dict(common, start_s=t, scoreboard_visible=visible, game_clock_state=state,
-                                classification="insufficient_info" if state == "unknown" else "clock_interval",
-                                reason=("scoreboard absent" if visible == "false" else
-                                        "unreadable clock" if seconds is None else
-                                        "insufficient clock evidence" if state == "unknown" else ""))
-            if seconds is not None:
-                interval.setdefault("game_clock_start", raw)
-                interval["game_clock_end"] = raw
-        if interval is not None:
-            segments.writerow(dict(interval, end_s=end))
-    return Result("complete" if start is not None else "empty", start, end)
+            reason = ""
+            if state == "unknown":
+                if visible == "false":
+                    reason = "scoreboard absent"
+                elif seconds is None:
+                    reason = "unreadable clock"
+                else:
+                    reason = "insufficient clock evidence"
+            mark(t, visible, state, reason, raw if seconds is not None else None)
+        if end is not None:
+            close_interval(end)
+    resolution = remote.resolution if remote is not None else profile.geometry if start is not None else None
+    if failure is not None:
+        return Result("partial" if start is not None else "failed", start, end, resolution, failure)
+    return Result("complete" if start is not None else "empty", start, end, resolution)
