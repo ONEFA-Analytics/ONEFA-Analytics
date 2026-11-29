@@ -5,7 +5,7 @@ import io
 import math
 import re
 import subprocess
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -13,7 +13,9 @@ from typing import TextIO
 
 from PIL import Image
 
-Box = tuple[int, int, int, int]
+from .profiles import Box as Box, Profile as Profile
+from .selection import select_profile as select_profile
+
 COMMON = "match_id video_id source_url broadcast profile_id".split()
 FRAMES = COMMON + ("video_time_s scoreboard_visible game_clock_raw game_clock_s game_clock_valid "
                    "game_clock_state play_clock_raw play_clock_s play_clock_valid play_clock_state "
@@ -40,26 +42,6 @@ class Frame:
 
 
 @dataclass(frozen=True)
-class Profile:
-    profile_id: str
-    geometry: tuple[int, int]
-    scoreboard: Box
-    game_clock: Box
-    fps: float = 2
-    stop_after_s: float = 1.5
-
-    def __post_init__(self) -> None:
-        outer = (0, 0, *self.geometry)
-        for box in (self.scoreboard, self.game_clock):
-            if not (outer[0] <= box[0] < box[2] <= outer[2] and
-                    outer[1] <= box[1] < box[3] <= outer[3]):
-                raise ValueError("Profile regions must nest inside the reference geometry")
-            outer = box
-        if not all(math.isfinite(v) and v > 0 for v in (self.fps, self.stop_after_s)):
-            raise ValueError("Sampling and stabilization settings must be finite and positive")
-
-
-@dataclass(frozen=True)
 class Result:
     status: str
     start_s: float | None
@@ -70,6 +52,27 @@ class Result:
 
 class _SourceError(Exception):
     """A source could not supply the full requested media."""
+
+
+def preview_frame(
+    url: str, *, at_s: float, geometry: tuple[int, int] | None = None,
+) -> Frame:
+    """Return the in-memory YouTube frame covering a source timestamp."""
+    from .youtube import YouTubeSource
+
+    if not math.isfinite(at_s) or at_s < 0:
+        raise ValueError("at_s must be finite and non-negative")
+    source = YouTubeSource(url, geometry, None, start_s=at_s)
+    try:
+        with closing(source.frames()) as frames:
+            for frame in frames:
+                if frame.start_s <= at_s < frame.end_s:
+                    return frame
+                if frame.start_s > at_s:
+                    break
+    except _SourceError as exc:
+        raise ValueError(str(exc)) from None
+    raise ValueError(f"No video frame covers {at_s:g} seconds")
 
 
 def _read(image: Image.Image) -> str:
@@ -122,8 +125,21 @@ def process(
     destination: Path,
     *,
     preview_s: float | None = None,
+    profile_changes: Sequence[tuple[float, Profile]] = (),
 ) -> Result:
     """Process in-memory frames or a YouTube URL and write both CSVs."""
+    changes = tuple(profile_changes)
+    profiles_by_id = {profile.profile_id: profile}
+    previous_time = -1.0
+    for boundary, selected in changes:
+        if not math.isfinite(boundary) or boundary < 0 or boundary <= previous_time:
+            raise ValueError("Profile changes require increasing, non-negative finite media timestamps")
+        if selected.geometry != profile.geometry:
+            raise ValueError("All profiles in one run must use the same geometry")
+        if profiles_by_id.setdefault(selected.profile_id, selected) != selected:
+            raise ValueError("One profile ID cannot identify different configurations in the same run")
+        previous_time = boundary
+
     remote = None
     if isinstance(source, str):
         from .youtube import YouTubeSource
@@ -138,6 +154,8 @@ def process(
     common = dict(asdict(identity), profile_id=profile.profile_id)
     start = end = None
     next_sample = 0.0
+    sampling_start = 0.0
+    change_index = 0
     clock = _Clock()
     interval: dict[str, str | float] | None = None
     failure = None
@@ -178,6 +196,47 @@ def process(
                 interval.setdefault("game_clock_start", reading)
                 interval["game_clock_end"] = reading
 
+        def write_unknown(begin: float, finish: float, reason: str) -> None:
+            segments.writerow(dict(
+                common, start_s=begin, end_s=finish, game_clock_state="unknown",
+                classification="insufficient_info", reason=reason,
+            ))
+
+        def write_unobserved(begin: float, finish: float, covered_until: float) -> None:
+            if begin < min(finish, covered_until):
+                write_unknown(begin, min(finish, covered_until), "profile change awaiting a frame")
+            if max(begin, covered_until) < finish:
+                write_unknown(max(begin, covered_until), finish, "source discontinuity")
+
+        def advance_profiles(
+            scope_start: float, covered_until: float, until: float, *, frame_follows: bool,
+        ) -> None:
+            nonlocal change_index, profile, clock, sampling_start, next_sample
+            unobserved_start = None
+            while change_index < len(changes):
+                boundary, selected = changes[change_index]
+                if boundary > until or (boundary == until and not frame_follows):
+                    break
+                boundary = max(boundary, scope_start)
+                if unobserved_start is None:
+                    unobserved_start = min(boundary, covered_until)
+                    close_interval(unobserved_start)
+                write_unobserved(unobserved_start, boundary, covered_until)
+                unobserved_start = boundary
+                profile = selected
+                common["profile_id"] = profile.profile_id
+                clock = _Clock()
+                sampling_start = next_sample = boundary
+                change_index += 1
+            if covered_until < until:
+                if unobserved_start is None:
+                    unobserved_start = covered_until
+                    close_interval(covered_until)
+                clock = _Clock()
+                next_sample = until
+            if unobserved_start is not None:
+                write_unobserved(unobserved_start, until, covered_until)
+
         for frame in source_frames:
             t = frame.start_s
             if (not math.isfinite(t) or not math.isfinite(frame.end_s) or
@@ -188,23 +247,18 @@ def process(
             if start is None:
                 start = 0.0 if remote is not None else t
                 end = start
-            if end is not None and t > end:
-                # Leave the gap separate even when its neighboring frame is unknown.
-                close_interval(end)
-                segments.writerow(dict(
-                    common, start_s=end, end_s=t, game_clock_state="unknown",
-                    classification="insufficient_info", reason="source discontinuity",
-                ))
-                clock = _Clock()
-                next_sample = t
+                sampling_start = start
+            assert end is not None
+            advance_profiles(start, end, t, frame_follows=True)
             end = frame.end_s
-            if t < next_sample:
+            # A sampling tick can round one float step above the media timestamp.
+            inclusive_time = math.nextafter(t, math.inf)
+            if inclusive_time < next_sample:
                 continue
-            next_tick = math.floor((t - start) * profile.fps) + 1
-            next_sample = start + next_tick / profile.fps
-            # Subtracting a nonzero media start can round an exact tick down.
-            if next_sample <= t:
-                next_sample = start + (next_tick + 1) / profile.fps
+            next_tick = math.floor((t - sampling_start) * profile.fps) + 1
+            next_sample = sampling_start + next_tick / profile.fps
+            if next_sample <= inclusive_time:
+                next_sample = sampling_start + (next_tick + 1) / profile.fps
             visible = {True: "true", False: "false", None: ""}[frame.scoreboard_visible]
             raw = "" if frame.scoreboard_visible is False else _read(frame.image.crop(profile.game_clock))
             match = re.fullmatch(r"([0-9]{1,2}):([0-5][0-9])", raw)
@@ -222,7 +276,8 @@ def process(
                 else:
                     reason = "insufficient clock evidence"
             mark(t, visible, state, reason, raw if seconds is not None else None)
-        if end is not None:
+        if start is not None and end is not None:
+            advance_profiles(start, end, end, frame_follows=False)
             close_interval(end)
     resolution = remote.resolution if remote is not None else profile.geometry if start is not None else None
     if failure is not None:

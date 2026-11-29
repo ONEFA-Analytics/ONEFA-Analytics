@@ -67,16 +67,22 @@ class _SequentialReader:
 
 
 class YouTubeSource:
-    def __init__(self, url: str, geometry: tuple[int, int], preview_s: float | None):
+    def __init__(
+        self, url: str, geometry: tuple[int, int] | None, preview_s: float | None, *, start_s: float = 0,
+    ):
         self.video_id = _video_id(url)
         self.url = f"https://www.youtube.com/watch?v={self.video_id}"
         self.geometry = geometry
         self.preview_s = preview_s
+        self.start_s = Fraction(str(start_s))
         self.resolution: tuple[int, int] | None = None
         if preview_s is not None and (not math.isfinite(preview_s) or preview_s <= 0):
             raise ValueError("preview_s must be finite and positive")
 
     def __iter__(self) -> Iterator[Frame]:
+        return self.frames()
+
+    def frames(self) -> Generator[Frame, None, None]:
         try:
             import av
             from yt_dlp import YoutubeDL
@@ -84,8 +90,12 @@ class YouTubeSource:
         except ImportError:
             raise _SourceError("YouTube input requires PyAV and yt-dlp") from None
 
-        width, height = self.geometry
-        selector = f"bestvideo[ext=webm][protocol=https][width={width}][height={height}]"
+        selector = "bestvideo[ext=webm][protocol=https]"
+        stream_description = "direct HTTPS WebM video"
+        if self.geometry is not None:
+            width, height = self.geometry
+            selector += f"[width={width}][height={height}]"
+            stream_description = f"direct {width}x{height} WebM video"
         # The third-party stubs currently omit False for the cache-disable option.
         options: Any = {
             "format": selector,
@@ -102,7 +112,7 @@ class YouTubeSource:
                 info = downloader.extract_info(self.url, download=False)
         except DownloadError:
             raise _SourceError(
-                f"YouTube extraction failed or supplied no direct {width}x{height} WebM video"
+                f"YouTube extraction failed or supplied no {stream_description}"
             ) from None
         if info.get("id") != self.video_id or info.get("live_status") not in {"was_live", "not_live"}:
             raise _SourceError("YouTube did not identify a finished video")
@@ -158,7 +168,7 @@ class YouTubeSource:
             raise _SourceError("Expected exactly one WebM video stream")
         stream = container.streams.video[0]
         self.resolution = (stream.width, stream.height)
-        if self.resolution != self.geometry:
+        if self.geometry is not None and self.resolution != self.geometry:
             raise _SourceError("Decoded video resolution does not match the scoreboard profile")
         stream.codec_context.thread_count = 1
         nominal = 1 / stream.average_rate if stream.average_rate else None
@@ -175,7 +185,7 @@ class YouTubeSource:
                 timestamp = decoded.pts * tick
                 if pending is not None and timestamp <= pending[0]:
                     raise _SourceError("Decoder returned non-increasing video timestamps")
-                if (decoded.width, decoded.height) != self.geometry:
+                if (decoded.width, decoded.height) != self.resolution:
                     raise _SourceError("Video resolution changed during decoding")
                 span = decoded.duration * tick if decoded.duration else nominal
                 if span is None or span <= 0:
@@ -194,7 +204,7 @@ class YouTubeSource:
                 if limit is not None:
                     boundary = min(boundary, limit)
                 start = max(_ZERO, start)
-                if boundary > start:
+                if boundary > max(start, self.start_s):
                     yield Frame(float(start), float(boundary), image.to_image())
                 if limit is not None and timestamp >= limit:
                     if boundary < limit:
@@ -209,7 +219,7 @@ class YouTubeSource:
             raise _SourceError("Decoder produced no frames")
         start, end, image, _ = pending
         boundary = min(end, limit) if limit is not None else end
-        if boundary > max(_ZERO, start):
+        if boundary > max(_ZERO, start, self.start_s):
             yield Frame(float(max(_ZERO, start)), float(boundary), image.to_image())
         if decode_failure is not None:
             raise decode_failure

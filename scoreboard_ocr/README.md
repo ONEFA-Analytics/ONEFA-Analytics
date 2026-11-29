@@ -6,37 +6,65 @@ Call `scoreboard_ocr.process(frames, identity, profile, destination)` with a seq
 generator of non-overlapping Pillow images wrapped in `Frame(start_s, end_s, image,
 scoreboard_visible)`. Times are in seconds of the original media. Visibility is an
 optional independent observation (true, false, or unknown). A profile ID identifies
-the layout and version. Both boxes use full-image pixel coordinates, with exclusive
-right and bottom edges. Set fps and stop_after_s on the profile to tune sampling.
-Keep the profile configuration alongside the run for reproducibility.
+the layout and version. All boxes use full-image pixel coordinates, with exclusive
+right and bottom edges. The scoreboard box contains the game-clock box and any
+configured play-clock, down, and distance boxes. Set `fps` and `stop_after_s` on the
+profile to tune sampling and clock validation.
 
 Use a fresh output directory for each run. The result reports status and the
-half-open media range. An empty image source returns `empty`. Confidence and
-optional fields are blank. Timestamp gaps appear as `insufficient_info` intervals.
+half-open media range. An empty image source returns `empty`. The profile stores
+optional boxes for auxiliary OCR in a later ticket. The auxiliary columns and OCR
+confidence are currently blank. Timestamp gaps appear as `insufficient_info` intervals.
 
 ## YouTube input
 
 Install Pillow, PyAV (tested with version 19), and `yt-dlp[default]` in the Python environment.
 YouTube extraction may require Node.js or Deno for JavaScript challenges.
+Manual selection opens a desktop window and requires Python's Tk support.
 
 ```python
 from pathlib import Path
-from scoreboard_ocr import Profile, SourceIdentity, process
+from scoreboard_ocr import Profile, SourceIdentity, preview_frame, process, select_profile
 
 url = "https://www.youtube.com/watch?v=mBAEOHhuNo8"
 identity = SourceIdentity("pilot-espn", "", "", "ESPN")
-profile = Profile("example-v1", (640, 360), (0, 0, 240, 90), (80, 20, 140, 55))
-result = process(url, identity, profile, Path("output/espn"), preview_s=3)
-print(result)
+config = Path("espn-bottom-v1.json")
+
+if not config.exists():
+    time_s = float(input("Source time with the scoreboard visible (seconds): "))
+    frame = preview_frame(url, at_s=time_s, geometry=(640, 360))
+    profile = select_profile(frame.image, "espn-bottom-v1")
+    if profile is None:
+        raise SystemExit("Selection canceled")
+    profile.save(config)
+
+destination = Path(input("Fresh output directory: "))
+result = process(url, identity, Profile.load(config), destination)
+print(result)  # Writes ocr_frames.csv and intervalos_revision.csv.
 ```
 
-The example regions illustrate the coordinate format. Set them for the selected
-scoreboard before reading a game. The URL supplies the canonical video ID and
-source URL, while the caller supplies the match ID and broadcast. The source
-must be a finished video with a direct HTTPS WebM stream at the profile's exact
-resolution. Visibility remains unknown for YouTube frames in this release.
+Choose an `at_s` where the scoreboard is visible. The preview decodes sequentially
+to that source timestamp and closes the stream after retrieving the frame. Omit
+`geometry` to let the preview select the best matching WebM stream and use its size.
+Draw the scoreboard and game clock, then draw each optional region or click
+**Skip field**. On a headless system, construct `Profile` directly using manually
+measured coordinates. Both the image and any scaled preview stay in memory.
 
-Omit `preview_s` to process the entire source. Keep the returned result with the
+The versioned JSON file stores the regions, reference geometry, and clock settings.
+Give each layout version its own ID, including variants from the same broadcast.
+Check that the layout still matches before reusing the profile. A new selection
+needs its own accuracy evaluation. For a known layout change within one video,
+pass `profile_changes=[(180.5, Profile.load(Path("espn-top-v2.json")))]` to `process`.
+Each change takes effect at the specified source time, starts fresh clock state and
+sampling, and closes the previous interval. Time after a mid-frame switch is marked
+unknown until the next frame. All profiles in a run must use the same geometry.
+
+The URL supplies the canonical video ID and source URL, while the caller supplies
+the match ID and broadcast. The source must be a finished video with a direct HTTPS
+WebM stream at the profile's exact resolution. Visibility remains unknown for YouTube
+frames in this release.
+
+Pass `preview_s=3` to `process` for a bounded test. Keep the returned result with the
 CSVs. It reports `complete` after successful end-of-stream checks, `partial` if it
 retained a decoded prefix, or `failed` if access or decoding produced no frames.
 The resolution is available once the decoder opens a video stream. A partial

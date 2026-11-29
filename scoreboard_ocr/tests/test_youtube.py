@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import tracemalloc
 from contextlib import nullcontext
 from email.message import Message
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import av
+import pytest
 from PIL import Image
 from yt_dlp import YoutubeDL
 
@@ -83,6 +85,118 @@ def _remote(monkeypatch, ticks: list[int], *, duration: float, rate: int = 10) -
 def _rows(directory: Path, name: str) -> list[dict[str, str]]:
     with (directory / name).open(newline="") as source:
         return list(csv.DictReader(source))
+
+
+def test_remote_preview_configures_reusable_profile_and_both_csvs(tmp_path, monkeypatch):
+    from scoreboard_ocr import preview_frame
+
+    response = _remote(monkeypatch, list(range(10)), duration=1)
+    preview = preview_frame(LINK, at_s=0.35)
+    assert (preview.start_s, preview.end_s, preview.image.size) == (0.3, 0.4, GEOMETRY)
+    assert response.closed
+    assert list(tmp_path.iterdir()) == []
+
+    profile = Profile("espn-bottom-v2", preview.image.size, (8, 32, 64, 64), (9, 33, 30, 52),
+                      fps=10, stop_after_s=0.2, down=(38, 33, 50, 52))
+    path = tmp_path / "profile.json"
+    profile.save(path)
+    data = json.loads(path.read_text(encoding="utf8"))
+    assert data["play_clock"] is None and data["distance"] is None
+    assert data["down"] == [38, 33, 50, 52]
+    reused = Profile.load(path)
+    assert reused == profile
+
+    _remote(monkeypatch, list(range(10)), duration=1)
+
+    def read_clock(*args, input, **kwargs):
+        with Image.open(io.BytesIO(input)) as crop:
+            assert crop.size == (21, 19)
+        return CompletedProcess([], 0, b"05:00\n")
+
+    monkeypatch.setattr("subprocess.run", read_clock)
+    output = tmp_path / "run"
+    result = process(LINK, IDENTITY, reused, output)
+
+    assert (result.status, result.end_s) == ("complete", 1)
+    frames = _rows(output, "ocr_frames.csv")
+    intervals = _rows(output, "intervalos_revision.csv")
+    assert {row["game_clock_valid"] for row in frames} == {"true"}
+    assert all(row["play_clock_raw"] == row["distance"] == "" for row in frames)
+    assert intervals[-1]["game_clock_state"] == "stopped"
+    for row in frames + intervals:
+        assert (row["match_id"], row["video_id"], row["source_url"], row["broadcast"], row["profile_id"]) == (
+            "game", "mBAEOHhuNo8", CANONICAL, "ESPN", "espn-bottom-v2",
+        )
+    assert {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()} == {
+        "profile.json", "run/ocr_frames.csv", "run/intervalos_revision.csv",
+    }
+
+
+def test_profile_change_partitions_a_gap_and_resets_game_clock(tmp_path, monkeypatch):
+    _remote(monkeypatch, [0, 1, 2, 6, 7, 8, 9], duration=1)
+    first = Profile("espn-top-v1", GEOMETRY, PROFILE.scoreboard, (0, 0, 32, 32),
+                    fps=10, stop_after_s=0.15)
+    second = Profile("espn-bottom-v2", GEOMETRY, PROFILE.scoreboard, (32, 32, 64, 64),
+                     fps=10, stop_after_s=0.15)
+
+    result = process(LINK, IDENTITY, first, tmp_path, profile_changes=[(0.45, second)])
+
+    assert (result.status, result.end_s) == ("complete", 1)
+    frames = _rows(tmp_path, "ocr_frames.csv")
+    assert [(float(row["video_time_s"]), row["profile_id"]) for row in frames] == [
+        (0, first.profile_id), (0.1, first.profile_id), (0.2, first.profile_id),
+        (0.6, second.profile_id), (0.7, second.profile_id), (0.8, second.profile_id),
+        (0.9, second.profile_id),
+    ]
+    assert frames[2]["game_clock_state"] == "stopped"
+    assert frames[3]["game_clock_state"] == "unknown"
+    intervals = _rows(tmp_path, "intervalos_revision.csv")
+    assert [(float(row["start_s"]), float(row["end_s"]), row["profile_id"]) for row in intervals] == [
+        (0, 0.2, first.profile_id), (0.2, 0.3, first.profile_id), (0.3, 0.45, first.profile_id),
+        (0.45, 0.6, second.profile_id), (0.6, 0.8, second.profile_id), (0.8, 1, second.profile_id),
+    ]
+
+
+def test_incompatible_regions_and_geometry_are_rejected(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="distance"):
+        Profile("test-v2", GEOMETRY, (0, 0, 32, 32), (0, 0, 16, 16), distance=(30, 30, 64, 64))
+    with pytest.raises(ValueError, match="geometry"):
+        wrong_geometry = Profile("test-v3", (32, 32), (0, 0, 32, 32), (0, 0, 16, 16))
+        process(LINK, IDENTITY, PROFILE, tmp_path / "run", profile_changes=[(0.5, wrong_geometry)])
+    assert not (tmp_path / "run").exists()
+
+    response = _remote(monkeypatch, [0, 1, 2], duration=0.3)
+    result = process(LINK, IDENTITY, wrong_geometry, tmp_path)
+    assert result.status == "failed" and result.start_s is None
+    assert "resolution" in result.reason
+    assert response.closed
+    assert _rows(tmp_path, "ocr_frames.csv") == _rows(tmp_path, "intervalos_revision.csv") == []
+
+
+def test_profile_change_inside_final_frame_does_not_reuse_prior_reading(tmp_path, monkeypatch):
+    _remote(monkeypatch, [0, 1, 2], duration=0.3)
+    second = Profile("test-v2", GEOMETRY, PROFILE.scoreboard, (32, 32, 64, 64))
+
+    result = process(LINK, IDENTITY, PROFILE, tmp_path, profile_changes=[(0.25, second)])
+
+    assert (result.status, result.end_s) == ("complete", 0.3)
+    assert {row["profile_id"] for row in _rows(tmp_path, "ocr_frames.csv")} == {PROFILE.profile_id}
+    before, after = _rows(tmp_path, "intervalos_revision.csv")
+    assert before["profile_id"] == PROFILE.profile_id and float(before["end_s"]) == 0.25
+    assert after["profile_id"] == second.profile_id
+    assert (float(after["start_s"]), float(after["end_s"])) == (0.25, 0.3)
+    assert after["game_clock_state"] == "unknown" and after["game_clock_start"] == ""
+
+
+def test_profile_change_keeps_sampling_on_exact_media_ticks(tmp_path, monkeypatch):
+    _remote(monkeypatch, list(range(6)), duration=0.6)
+    second = Profile("test-v2", GEOMETRY, PROFILE.scoreboard, (32, 32, 64, 64), fps=10)
+
+    process(LINK, IDENTITY, PROFILE, tmp_path, profile_changes=[(0.1, second)])
+
+    rows = _rows(tmp_path, "ocr_frames.csv")
+    assert [float(row["video_time_s"]) for row in rows] == [0, 0.1, 0.2, 0.3, 0.4, 0.5]
+    assert [row["profile_id"] for row in rows] == [PROFILE.profile_id] + [second.profile_id] * 5
 
 
 def test_youtube_uses_canonical_identity_and_preserves_media_gaps(tmp_path, monkeypatch):
