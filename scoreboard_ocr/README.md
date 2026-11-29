@@ -16,6 +16,27 @@ half-open media range. An empty image source returns `empty`. The profile stores
 optional boxes for auxiliary OCR in a later ticket. The auxiliary columns and OCR
 confidence are currently blank. Timestamp gaps appear as `insufficient_info` intervals.
 
+## Game-clock validation
+
+The clock accepts `M:SS` or `MM:SS` with seconds from `00` through `59`.
+`ocr_frames.csv` keeps the raw text even when its numeric reading is rejected.
+An empty numeric field means no accepted reading. A reading of `00:00` is zero.
+Changes in supplied scoreboard visibility are sampled even between regular ticks.
+
+A countdown decrease must fit the elapsed media time, rounded up to the next
+second, from each of the last two accepted readings. Entering `running` requires
+a drop corroborated by a following reading. The clock enters `stopped` after at
+least three accepted equal readings spanning `stop_after_s` (1.5 seconds by default).
+A single incompatible reading
+bracketed by compatible readings with the same visibility can be rejected without
+splitting a known interval. The rejected sample contributes no clock value.
+
+The filter looks ahead up to two samples within the current source span and profile.
+Explicit absence, unbridged unreadable readings, incompatible jumps, and source
+gaps leave `unknown` coverage and require fresh evidence. Unknown intervals split
+when the reason changes, so the CSV distinguishes missing scoreboards, unreadable
+clocks, discontinuities, and readings awaiting confirmation.
+
 ## YouTube input
 
 Install Pillow, PyAV (tested with version 19), and `yt-dlp[default]` in the Python environment.

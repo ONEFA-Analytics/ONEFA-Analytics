@@ -3,8 +3,8 @@
 import csv
 import io
 import math
-import re
 import subprocess
+from collections import deque
 from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -13,6 +13,7 @@ from typing import TextIO
 
 from PIL import Image
 
+from .clock import Clock, Sample
 from .profiles import Box as Box, Profile as Profile
 from .selection import select_profile as select_profile
 
@@ -95,29 +96,6 @@ def _output(path: Path) -> Iterator[TextIO]:
         raise
 
 
-@dataclass
-class _Clock:
-    previous: int | None = None
-    last_time: float = 0
-    unchanged_since: float = 0
-    equal_samples: int = 0
-    state: str = "unknown"
-
-    def observe(self, seconds: int | None, t: float, stop_after: float) -> str:
-        self.equal_samples = self.equal_samples + 1 if seconds == self.previous else 1
-        if seconds is None or self.previous is None:
-            self.state = "unknown"
-        elif seconds != self.previous:
-            drop = self.previous - seconds
-            self.state = "running" if 0 < drop <= math.ceil(t - self.last_time) else "unknown"
-        elif self.equal_samples >= 3 and t - self.unchanged_since >= stop_after:
-            self.state = "stopped"
-        if seconds != self.previous:
-            self.unchanged_since = t
-        self.previous, self.last_time = seconds, t
-        return self.state
-
-
 def process(
     source: Iterable[Frame] | str,
     identity: SourceIdentity,
@@ -156,7 +134,8 @@ def process(
     next_sample = 0.0
     sampling_start = 0.0
     change_index = 0
-    clock = _Clock()
+    clock = Clock(profile.stop_after_s)
+    pending: deque[Sample] = deque()
     interval: dict[str, str | float] | None = None
     failure = None
 
@@ -185,7 +164,8 @@ def process(
             t: float, visible: str, state: str, reason: str, reading: str | None = None
         ) -> None:
             nonlocal interval
-            if interval is None or (interval["game_clock_state"], interval["scoreboard_visible"]) != (state, visible):
+            if interval is None or (interval["game_clock_state"], interval["scoreboard_visible"],
+                                    interval["reason"]) != (state, visible, reason):
                 close_interval(t)
                 interval = dict(
                     common, start_s=t, scoreboard_visible=visible, game_clock_state=state,
@@ -195,6 +175,22 @@ def process(
             if reading is not None:
                 interval.setdefault("game_clock_start", reading)
                 interval["game_clock_end"] = reading
+
+        def emit_sample() -> None:
+            sample = pending.popleft()
+            following = pending[0] if pending else None
+            later = pending[1] if len(pending) > 1 else None
+            reading = clock.evaluate(sample, following, later)
+            visible = {True: "true", False: "false", None: ""}[sample.visible]
+            valid = reading.seconds is not None
+            observations.writerow(dict(common, video_time_s=sample.time_s, scoreboard_visible=visible,
+                                       game_clock_raw=sample.raw, game_clock_s=reading.seconds,
+                                       game_clock_valid=str(valid).lower(), game_clock_state=reading.state))
+            mark(sample.time_s, visible, reading.state, reading.reason, sample.raw if valid else None)
+
+        def flush_pending() -> None:
+            while pending:
+                emit_sample()
 
         def write_unknown(begin: float, finish: float, reason: str) -> None:
             segments.writerow(dict(
@@ -219,20 +215,22 @@ def process(
                     break
                 boundary = max(boundary, scope_start)
                 if unobserved_start is None:
+                    flush_pending()
                     unobserved_start = min(boundary, covered_until)
                     close_interval(unobserved_start)
                 write_unobserved(unobserved_start, boundary, covered_until)
                 unobserved_start = boundary
                 profile = selected
                 common["profile_id"] = profile.profile_id
-                clock = _Clock()
+                clock = Clock(profile.stop_after_s)
                 sampling_start = next_sample = boundary
                 change_index += 1
             if covered_until < until:
                 if unobserved_start is None:
+                    flush_pending()
                     unobserved_start = covered_until
                     close_interval(covered_until)
-                clock = _Clock()
+                    clock = Clock(profile.stop_after_s)
                 next_sample = until
             if unobserved_start is not None:
                 write_unobserved(unobserved_start, until, covered_until)
@@ -253,30 +251,19 @@ def process(
             end = frame.end_s
             # A sampling tick can round one float step above the media timestamp.
             inclusive_time = math.nextafter(t, math.inf)
-            if inclusive_time < next_sample:
+            if inclusive_time >= next_sample:
+                next_tick = math.floor((t - sampling_start) * profile.fps) + 1
+                next_sample = sampling_start + next_tick / profile.fps
+                if next_sample <= inclusive_time:
+                    next_sample = sampling_start + (next_tick + 1) / profile.fps
+            elif not pending or pending[-1].visible is frame.scoreboard_visible:
                 continue
-            next_tick = math.floor((t - sampling_start) * profile.fps) + 1
-            next_sample = sampling_start + next_tick / profile.fps
-            if next_sample <= inclusive_time:
-                next_sample = sampling_start + (next_tick + 1) / profile.fps
-            visible = {True: "true", False: "false", None: ""}[frame.scoreboard_visible]
             raw = "" if frame.scoreboard_visible is False else _read(frame.image.crop(profile.game_clock))
-            match = re.fullmatch(r"([0-9]{1,2}):([0-5][0-9])", raw)
-            seconds = int(match[1]) * 60 + int(match[2]) if match else None
-            state = clock.observe(seconds, t, profile.stop_after_s)
-            observations.writerow(dict(common, video_time_s=t, scoreboard_visible=visible,
-                                       game_clock_raw=raw, game_clock_s=seconds,
-                                       game_clock_valid=str(seconds is not None).lower(), game_clock_state=state))
-            reason = ""
-            if state == "unknown":
-                if visible == "false":
-                    reason = "scoreboard absent"
-                elif seconds is None:
-                    reason = "unreadable clock"
-                else:
-                    reason = "insufficient clock evidence"
-            mark(t, visible, state, reason, raw if seconds is not None else None)
+            pending.append(Sample(t, raw, frame.scoreboard_visible))
+            if len(pending) == 3:
+                emit_sample()
         if start is not None and end is not None:
+            flush_pending()
             advance_profiles(start, end, end, frame_follows=False)
             close_interval(end)
     resolution = remote.resolution if remote is not None else profile.geometry if start is not None else None
