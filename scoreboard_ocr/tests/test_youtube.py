@@ -16,6 +16,7 @@ from PIL import Image
 from yt_dlp import YoutubeDL
 
 from scoreboard_ocr import Profile, SourceIdentity, process
+from scoreboard_ocr.evaluation import evaluate
 
 
 LINK = "  https://youtu.be/mBAEOHhuNo8?t=123&list=playlist  "
@@ -241,6 +242,37 @@ def test_youtube_reports_partial_when_media_ends_before_precise_metadata(tmp_pat
 
     assert (result.status, result.start_s, result.end_s) == ("partial", 0, 0.3)
     assert result.reason == "Decoded video ended before the declared source duration"
+
+
+def test_pilot_evaluation_on_incomplete_youtube_run_uses_canonical_video_and_prefix(tmp_path, monkeypatch):
+    _remote(monkeypatch, [0, 1, 2], duration=0.9)
+    reference = tmp_path / "manual.json"
+    reference.write_text(json.dumps({
+        "schema_version": 1,
+        "source": {"match_id": "game", "video_id": "mBAEOHhuNo8",
+                   "source_url": CANONICAL, "broadcast": "ESPN"},
+        "profile_id": PROFILE.profile_id,
+        "timebase": "source_seconds",
+        "start_s": 0,
+        "end_s": 0.9,
+        "evidence": "manual_complete",
+        "provenance": "Controlled full-scope reference",
+        "readings": [
+            {"video_time_s": 0, "game_clock_s": 300, "play_clock_s": None},
+            {"video_time_s": 0.3, "game_clock_s": 300, "play_clock_s": None},
+        ],
+        "intervals": [{"start_s": 0, "end_s": 0.9,
+                       "scoreboard_visible": True, "game_clock_state": "stopped"}],
+    }), encoding="utf8")
+
+    report = evaluate(LINK, IDENTITY, PROFILE, tmp_path / "run", reference=reference)
+    assert report["processing"]["status"] == "partial"
+    assert report["measured_scope_s"] == (0, 0.3)
+    assert report["excluded_reference_readings"] == 1
+    assert report["timeline"]["scoreboard_visible"]["confusion_s"] == {"true": {"unknown": 0.3}}
+    assert report["readings"]["game_clock"]["expected"] == report["readings"]["game_clock"]["correct"] == 1
+    assert report["pending"] == ["full_processing", "unprocessed_reference_scope"]
+    assert not report["evaluated_full_source"]
 
 
 def test_youtube_webm_timestamp_rounding_preserves_sampling_cadence(tmp_path, monkeypatch):

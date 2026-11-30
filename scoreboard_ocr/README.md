@@ -176,3 +176,103 @@ other resolutions and codecs, compare peak RSS with `/usr/bin/time -v`.
 The bounded ESPN access check on 2026-11-27 selected a 640 × 360 stream for
 `mBAEOHhuNo8`. The media request returned HTTP 403. The result was `failed`
 with zero frame and interval rows. The access check measured no OCR accuracy.
+
+## Evaluate an OCR pilot
+
+Use the same video and layout profile for processing and review.
+`evaluate` runs the public processor with a single profile, reads the two
+CSVs it writes, and returns a JSON-serializable report. For a catalog video,
+pass `source.source_url` and `source.identity` from the example above.
+
+```python
+import json
+from pathlib import Path
+from scoreboard_ocr.evaluation import evaluate
+
+destination = Path("output/pilot-espn")
+report = evaluate(url, identity, profile, destination, reference=Path("espn-reference.json"))
+with (destination / "evaluation.json").open("x", encoding="utf8") as stream:
+    json.dump(report, stream, ensure_ascii=False, indent=2)
+```
+
+Supply a UTF-8 JSON reference for the exact video. This example describes
+three seconds of synthetic evidence.
+
+```json
+{
+  "schema_version": 1,
+  "source": {
+    "match_id": "pilot",
+    "video_id": "test-video",
+    "source_url": "fixture:pilot",
+    "broadcast": "Test"
+  },
+  "profile_id": "test-v1",
+  "timebase": "source_seconds",
+  "start_s": 0,
+  "end_s": 3,
+  "evidence": "synthetic",
+  "provenance": "Controlled pilot fixture",
+  "readings": [
+    {"video_time_s": 0, "game_clock_s": 600, "play_clock_s": 20},
+    {"video_time_s": 1, "game_clock_s": 599, "play_clock_s": null}
+  ],
+  "intervals": [
+    {"start_s": 0, "end_s": 2, "scoreboard_visible": true, "game_clock_state": "running"},
+    {"start_s": 2, "end_s": 3, "scoreboard_visible": false, "game_clock_state": "unknown"}
+  ]
+}
+```
+
+- For a human review, use `manual_partial` for a selected range or
+  `manual_complete` after reviewing from time zero to the end of the video.
+  Record who reviewed it, when, and how in `provenance`. Label the scoreboard
+  as visible, absent, or indeterminate (`null`). Use `running`, `stopped`, or
+  `unknown` for game-clock state. Annotate unknown state where it cannot be
+  established. The intervals must partition the half-open reference range.
+- Enter independently reviewed clock readings at increasing, unique source
+  timestamps within that range. Record total integer seconds and use `null`
+  for an unavailable or unreadable clock. Zero denotes a visible zero reading.
+  The reference can use selected sample timestamps and needs no clip or play
+  inventory. For YouTube, use the canonical video ID and watch URL from the
+  CSVs, with no playback offset. Use the same match ID, broadcast and profile
+  ID as the run, and give each layout version its own profile ID.
+- Metrics use the intersection of reviewed and processed time. The report
+  identifies the processed, reference, and measured scopes and counts reference
+  reading rows excluded from comparison. Disjoint scopes and incompatible
+  source, timebase, or profile identifiers raise an error. Omit `reference`
+  to run the processor and get descriptive coverage with review marked pending.
+- For each clock, accuracy is exact matches divided by the number of non-null
+  manual values in scope. Copy the exact source timestamps from
+  `ocr_frames.csv` when selecting frames to review, and read the video for
+  the reference values. Reading alignment has zero tolerance. Invalid or
+  unmatched samples count as missing. Valid-reading coverage is valid CSV
+  samples divided by all CSV samples in scope, including samples outside the
+  manual reading list.
+  A zero denominator gives JSON `null`.
+- The interval CSV supplies time-weighted confusion matrices for game-clock
+  state and visibility. Cells are seconds of overlap, with reference labels
+  as rows and observed labels as columns. The report also lists unknown
+  duration and source discontinuities. Adjacent intervals with the same label
+  are coalesced independently for each field, so a reason change alone does
+  not count as a transition.
+- Transitions are paired by direction, in time order within each direction,
+  using the first available observed transition within
+  `transition_tolerance_s` seconds (default 1, inclusive). The report records
+  missed and unexpected transitions, signed observed-minus-reference errors,
+  and the mean absolute error for matched transitions. A fragmentation is one
+  reference interval overlapping multiple observed intervals of the same label.
+  A fusion is the reverse. These events require positive overlap and use no
+  tolerance. Neither alignment tolerance is an acceptance threshold.
+- `evaluated_full_source` describes scope. It requires a complete human
+  reference and a complete, unbounded run with matching extents and no source
+  discontinuities. For frame iterables the caller supplies the full source.
+  Inspect `pending` for incomplete processing, review coverage, or a clock
+  without manual readings. The report records profile settings, decoded
+  resolution and processing status so reviewers can interpret the metrics.
+  It leaves any judgment of pilot or layout quality to the human review.
+
+Media processing retains its bounded memory usage. Evaluation then holds
+sampled readings, interval summaries, and the manual reference in memory.
+Reading the interval CSV also loads one interval's auxiliary notes field at
+a time, so a long event list can add to evaluation memory use.

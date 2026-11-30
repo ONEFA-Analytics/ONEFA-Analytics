@@ -27,6 +27,7 @@ FRAMES = COMMON + ("video_time_s scoreboard_visible game_clock_raw game_clock_s 
 INTERVALS = COMMON + ("start_s end_s scoreboard_visible game_clock_start game_clock_end game_clock_state "
                       "play_clock_start play_clock_end play_clock_state play_clock_reset_count down_start "
                       "down_end distance_start distance_end classification reason notes").split()
+_SOURCE_DISCONTINUITY = "source discontinuity"
 
 
 @dataclass(frozen=True)
@@ -277,7 +278,7 @@ def process(
             if begin < min(finish, covered_until):
                 write_unknown(begin, min(finish, covered_until), "profile change awaiting a frame")
             if max(begin, covered_until) < finish:
-                write_unknown(max(begin, covered_until), finish, "source discontinuity")
+                write_unknown(max(begin, covered_until), finish, _SOURCE_DISCONTINUITY)
 
         def advance_profiles(
             scope_start: float, covered_until: float, until: float, *, frame_follows: bool,
