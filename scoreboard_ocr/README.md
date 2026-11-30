@@ -124,6 +124,37 @@ The resolution is available once the decoder opens a video stream. A partial
 run reports where coverage ends and why processing stopped. The processing
 window uses media timestamps and ignores URL playback offsets.
 
+## Run from MatchLinks.xlsx
+
+Install `openpyxl` alongside the YouTube dependencies. The loader reads the first
+worksheet by column name and reports invalid records by Excel row number. Date
+cells can use Excel dates or `YYYY-MM-DD` text.
+
+```python
+from pathlib import Path
+from scoreboard_ocr import Profile, process
+from scoreboard_ocr.catalog import load_matchlinks
+
+catalog = load_matchlinks(Path("MatchLinks.xlsx"))
+for source in catalog.sources:
+    print(source.row_number, source.match_date, source.local_team, source.away_team,
+          source.catalog_match_id, source.broadcast, source.source_url)
+for row_number, issue in catalog.issues.items():
+    print(f"Row {row_number}: {issue}")
+
+source = catalog.select(int(input("Excel row number: ")))
+profile = Profile.load(Path(input("Scoreboard profile JSON: ")))
+result = process(source.source_url, source.identity, profile, source.output_directory(Path("output")))
+print(result)
+```
+
+Match IDs ending in `_P1`, `_P2`, and similar positive part numbers share the
+base ID in both CSVs. Each record also exposes the original MatchLinks ID and
+its part number. Each video has its own media timeline and an output directory
+named `row-<Excel row>-<video ID>`. Use a fresh output root to rerun a selected
+record. Choose the layout profile for the selected video. The workbook is opened
+read-only and any invalid selected row raises an error before processing starts.
+
 ## Memory and verification
 
 The HTTP reader and FFmpeg I/O buffer each use 64 KiB reads. FFmpeg stream

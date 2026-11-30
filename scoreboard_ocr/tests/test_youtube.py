@@ -54,12 +54,13 @@ class _Response(io.BytesIO):
         return super().read(size)
 
 
-def _remote(monkeypatch, ticks: list[int], *, duration: float, rate: int = 10) -> _Response:
+def _remote(monkeypatch, ticks: list[int], *, duration: float, rate: int = 10,
+            video_id: str = "mBAEOHhuNo8") -> _Response:
     def resolve(self, url, *, download):
-        assert url == CANONICAL
+        assert url == f"https://www.youtube.com/watch?v={video_id}"
         assert download is False
         return {
-            "id": "mBAEOHhuNo8",
+            "id": video_id,
             "live_status": "was_live",
             "duration": duration,
             "url": SIGNED,

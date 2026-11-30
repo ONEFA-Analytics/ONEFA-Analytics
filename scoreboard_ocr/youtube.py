@@ -23,7 +23,8 @@ _TIMEOUT_S = 10
 _ZERO = Fraction(0)
 
 
-def _video_id(url: str) -> str:
+def normalize_youtube_url(url: str) -> tuple[str, str]:
+    """Return the video ID and canonical URL without playback parameters."""
     parsed = urlsplit(url.strip())
     host = parsed.hostname
     if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
@@ -42,7 +43,7 @@ def _video_id(url: str) -> str:
         candidate = ""
     if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate) is None:
         raise ValueError("Expected a YouTube video URL with a valid video ID")
-    return candidate
+    return candidate, f"https://www.youtube.com/watch?v={candidate}"
 
 
 class _SequentialReader:
@@ -70,8 +71,7 @@ class YouTubeSource:
     def __init__(
         self, url: str, geometry: tuple[int, int] | None, preview_s: float | None, *, start_s: float = 0,
     ):
-        self.video_id = _video_id(url)
-        self.url = f"https://www.youtube.com/watch?v={self.video_id}"
+        self.video_id, self.url = normalize_youtube_url(url)
         self.geometry = geometry
         self.preview_s = preview_s
         self.start_s = Fraction(str(start_s))
