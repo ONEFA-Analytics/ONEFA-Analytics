@@ -12,9 +12,8 @@ configured play-clock, down, and distance boxes. Set `fps` and `stop_after_s` on
 profile to tune sampling and clock validation.
 
 Use a fresh output directory for each run. The result reports status and the
-half-open media range. An empty image source returns `empty`. The profile stores
-optional boxes for auxiliary OCR in a later ticket. The auxiliary columns and OCR
-confidence are currently blank. Timestamp gaps appear as `insufficient_info` intervals.
+half-open media range. An empty image source returns `empty`. OCR confidence is
+currently blank. Timestamp gaps appear as `insufficient_info` intervals.
 
 ## Game-clock validation
 
@@ -36,6 +35,39 @@ Explicit absence, unbridged unreadable readings, incompatible jumps, and source
 gaps leave `unknown` coverage and require fresh evidence. Unknown intervals split
 when the reason changes, so the CSV distinguishes missing scoreboards, unreadable
 clocks, discontinuities, and readings awaiting confirmation.
+
+## Auxiliary readings
+
+The play clock accepts seconds from 0 through 40, with an optional `:`, `0:`,
+or `00:` prefix. Down accepts 1 through 4 with an optional English ordinal
+suffix. Distance accepts 0 through 99, `GOAL`, or `INCHES`. The frame CSV keeps
+the raw texts in `play_clock_raw`, `down_raw`, and `distance_raw`. Accepted
+readings appear in `play_clock_s`, `down`, and `distance`. Distance labels are
+normalized to lowercase. An unconfigured field has blank output.
+
+The play clock is tracked independently. Equal consecutive values are `stable`,
+a plausible decrease is `counting_down`, and an increase is `possible_reset`.
+A decrease must fit the elapsed media time rounded up to the next second.
+An isolated jump is rejected when its neighboring readings support a plausible
+countdown and the jump does not fit that sequence.
+Explicit scoreboard absence gives `not_visible`. Unreadable, implausible, and
+first readings after a break give `unknown`. Missing evidence breaks comparisons
+for that field. Source gaps and profile changes restart all auxiliary comparisons.
+
+Intervals follow game-clock state and scoreboard visibility. They keep the first
+and last valid auxiliary readings and use `mixed` when the play-clock state varies.
+The reset count is blank when no valid play-clock reading exists in the interval.
+Otherwise it is the number of reported possible resets, including zero.
+
+The `notes` cell contains a JSON array when an interval has auxiliary events.
+Each event has `type`, `video_time_s`, `from`, and `to`. Types are
+`play_clock_possible_reset`, `down_change`, and `distance_change`. At the same
+timestamp they appear in that order. These events identify locations for review.
+A decoded cell can look like this.
+
+```json
+[{"type":"play_clock_possible_reset","video_time_s":125.5,"from":8,"to":40}]
+```
 
 ## YouTube input
 
@@ -98,8 +130,10 @@ The HTTP reader and FFmpeg I/O buffer each use 64 KiB reads. FFmpeg stream
 probing is configured for 256 KiB and one second of media. The demuxer uses
 sequential WebM input and skips the index. Decoder reference frames and the
 Pillow image and crop add memory proportional to resolution and codec, while
-the timeline and CSV writers retain a fixed number of rows. Sampling reduces
-OCR work. The decoder still reads the compressed video stream.
+the timeline and CSV writers retain a fixed number of rows. Large auxiliary
+event arrays spool after 64 KiB and stream into the final CSV as one field.
+Readers with per-field limits may need to raise them for long intervals.
+Sampling reduces OCR work. The decoder still reads the compressed video stream.
 
 Run `python3 -m pytest scoreboard_ocr/tests` with dependencies installed.
 The duration test streams 20-second and 400-second controlled WebM sources

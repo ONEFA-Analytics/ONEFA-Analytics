@@ -108,12 +108,14 @@ def test_remote_preview_configures_reusable_profile_and_both_csvs(tmp_path, monk
 
     _remote(monkeypatch, list(range(10)), duration=1)
 
-    def read_clock(*args, input, **kwargs):
+    def read_scoreboard_field(*args, input, **kwargs):
         with Image.open(io.BytesIO(input)) as crop:
-            assert crop.size == (21, 19)
-        return CompletedProcess([], 0, b"05:00\n")
+            if crop.size == (21, 19):
+                return CompletedProcess([], 0, b"05:00\n")
+            assert crop.size == (12, 19)
+            return CompletedProcess([], 0, b"3RD\n")
 
-    monkeypatch.setattr("subprocess.run", read_clock)
+    monkeypatch.setattr("subprocess.run", read_scoreboard_field)
     output = tmp_path / "run"
     result = process(LINK, IDENTITY, reused, output)
 
@@ -121,6 +123,7 @@ def test_remote_preview_configures_reusable_profile_and_both_csvs(tmp_path, monk
     frames = _rows(output, "ocr_frames.csv")
     intervals = _rows(output, "intervalos_revision.csv")
     assert {row["game_clock_valid"] for row in frames} == {"true"}
+    assert {(row["down_raw"], row["down"]) for row in frames} == {("3RD", "3")}
     assert all(row["play_clock_raw"] == row["distance"] == "" for row in frames)
     assert intervals[-1]["game_clock_state"] == "stopped"
     for row in frames + intervals:

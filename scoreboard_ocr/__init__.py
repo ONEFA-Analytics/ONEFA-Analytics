@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 import math
 import subprocess
 from collections import deque
@@ -9,10 +10,12 @@ from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 from typing import TextIO
 
 from PIL import Image
 
+from .auxiliary import AuxiliarySignals, RawSignals, Signals
 from .clock import Clock, Sample
 from .profiles import Box as Box, Profile as Profile
 from .selection import select_profile as select_profile
@@ -20,7 +23,7 @@ from .selection import select_profile as select_profile
 COMMON = "match_id video_id source_url broadcast profile_id".split()
 FRAMES = COMMON + ("video_time_s scoreboard_visible game_clock_raw game_clock_s game_clock_valid "
                    "game_clock_state play_clock_raw play_clock_s play_clock_valid play_clock_state "
-                   "down distance ocr_confidence").split()
+                   "down distance ocr_confidence down_raw distance_raw").split()
 INTERVALS = COMMON + ("start_s end_s scoreboard_visible game_clock_start game_clock_end game_clock_state "
                       "play_clock_start play_clock_end play_clock_state play_clock_reset_count down_start "
                       "down_end distance_start distance_end classification reason notes").split()
@@ -51,6 +54,12 @@ class Result:
     reason: str | None = None
 
 
+@dataclass(frozen=True)
+class _PendingFrame:
+    game: Sample
+    auxiliary: RawSignals
+
+
 class _SourceError(Exception):
     """A source could not supply the full requested media."""
 
@@ -76,13 +85,68 @@ def preview_frame(
     raise ValueError(f"No video frame covers {at_s:g} seconds")
 
 
-def _read(image: Image.Image) -> str:
+def _read(image: Image.Image, whitelist: str | None = "0123456789:") -> str:
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
-    result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7",
-                             "-c", "tessedit_char_whitelist=0123456789:"],
-                            input=buffer.getvalue(), capture_output=True, check=True)
+    command = ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"]
+    if whitelist is not None:
+        command.extend(("-c", f"tessedit_char_whitelist={whitelist}"))
+    result = subprocess.run(command, input=buffer.getvalue(), capture_output=True, check=True)
     return result.stdout.decode().strip()
+
+
+def _read_auxiliary(image: Image.Image, regions: Profile, visible: bool | None) -> RawSignals:
+    def read(box: Box | None) -> str | None:
+        if box is None:
+            return None
+        if visible is False:
+            return ""
+        try:
+            return _read(image.crop(box), whitelist=None)
+        except (subprocess.SubprocessError, OSError, UnicodeDecodeError):
+            return ""
+
+    return RawSignals(read(regions.play_clock), read(regions.down), read(regions.distance))
+
+
+def _record_auxiliary(
+    interval: dict[str, str | float], signals: Signals, events: "SpooledTemporaryFile[str]",
+) -> None:
+    for field, value in (("play_clock", signals.play_clock_s), ("down", signals.down),
+                         ("distance", signals.distance)):
+        if value is not None:
+            interval.setdefault(f"{field}_start", value)
+            interval[f"{field}_end"] = value
+    if signals.play_clock_state:
+        previous = interval.setdefault("play_clock_state", signals.play_clock_state)
+        if previous != signals.play_clock_state:
+            interval["play_clock_state"] = "mixed"
+    if signals.play_clock_s is not None:
+        count = int(interval.get("play_clock_reset_count", 0))
+        interval["play_clock_reset_count"] = count + int(signals.play_clock_state == "possible_reset")
+    for event in signals.events:
+        if events.tell():
+            events.write(",")
+        json.dump(event, events, separators=(",", ":"))
+
+
+def _write_interval(
+    writer: csv.DictWriter, stream: TextIO, row: dict[str, str | float], events: "SpooledTemporaryFile[str]",
+) -> None:
+    if not events.tell():
+        writer.writerow(row)
+        return
+    # notes is the final CSV field. Escape it as it streams from the spool so
+    # a long interval never requires the full JSON array in memory.
+    prefix = io.StringIO(newline="")
+    csv.writer(prefix).writerow(row.get(field, "") for field in INTERVALS[:-1])
+    stream.write(prefix.getvalue().removesuffix("\r\n") + ',"[')
+    events.seek(0)
+    while chunk := events.read(8192):
+        stream.write(chunk.replace('"', '""'))
+    stream.write(']"\r\n')
+    events.seek(0)
+    events.truncate()
 
 
 @contextmanager
@@ -135,7 +199,8 @@ def process(
     sampling_start = 0.0
     change_index = 0
     clock = Clock(profile.stop_after_s)
-    pending: deque[Sample] = deque()
+    auxiliary = AuxiliarySignals()
+    pending: deque[_PendingFrame] = deque()
     interval: dict[str, str | float] | None = None
     failure = None
 
@@ -148,6 +213,7 @@ def process(
 
     with (_output(destination / "ocr_frames.csv") as frames,
           _output(destination / "intervalos_revision.csv") as intervals,
+          SpooledTemporaryFile(max_size=65536, mode="w+t", encoding="utf8", newline="") as events,
           closing(acquired()) as source_frames):
         observations = csv.DictWriter(frames, FRAMES)
         segments = csv.DictWriter(intervals, INTERVALS)
@@ -157,11 +223,11 @@ def process(
         def close_interval(boundary: float) -> None:
             nonlocal interval
             if interval is not None:
-                segments.writerow(dict(interval, end_s=boundary))
+                _write_interval(segments, intervals, dict(interval, end_s=boundary), events)
                 interval = None
 
         def mark(
-            t: float, visible: str, state: str, reason: str, reading: str | None = None
+            t: float, visible: str, state: str, reason: str, reading: str | None, signals: Signals,
         ) -> None:
             nonlocal interval
             if interval is None or (interval["game_clock_state"], interval["scoreboard_visible"],
@@ -175,18 +241,27 @@ def process(
             if reading is not None:
                 interval.setdefault("game_clock_start", reading)
                 interval["game_clock_end"] = reading
+            _record_auxiliary(interval, signals, events)
 
         def emit_sample() -> None:
-            sample = pending.popleft()
+            observed = pending.popleft()
+            sample, raw = observed.game, observed.auxiliary
             following = pending[0] if pending else None
-            later = pending[1] if len(pending) > 1 else None
-            reading = clock.evaluate(sample, following, later)
+            later = pending[1].game if len(pending) > 1 else None
+            reading = clock.evaluate(sample, following.game if following else None, later)
+            following_clock = (following.game.time_s, following.auxiliary.play_clock) if following else None
+            signals = auxiliary.observe(sample.time_s, sample.visible, raw, following_clock)
             visible = {True: "true", False: "false", None: ""}[sample.visible]
             valid = reading.seconds is not None
             observations.writerow(dict(common, video_time_s=sample.time_s, scoreboard_visible=visible,
                                        game_clock_raw=sample.raw, game_clock_s=reading.seconds,
-                                       game_clock_valid=str(valid).lower(), game_clock_state=reading.state))
-            mark(sample.time_s, visible, reading.state, reading.reason, sample.raw if valid else None)
+                                       game_clock_valid=str(valid).lower(), game_clock_state=reading.state,
+                                       play_clock_raw=raw.play_clock, play_clock_s=signals.play_clock_s,
+                                       play_clock_valid=(str(signals.play_clock_s is not None).lower()
+                                                         if raw.play_clock is not None else ""),
+                                       play_clock_state=signals.play_clock_state, down=signals.down,
+                                       distance=signals.distance, down_raw=raw.down, distance_raw=raw.distance))
+            mark(sample.time_s, visible, reading.state, reading.reason, sample.raw if valid else None, signals)
 
         def flush_pending() -> None:
             while pending:
@@ -207,7 +282,7 @@ def process(
         def advance_profiles(
             scope_start: float, covered_until: float, until: float, *, frame_follows: bool,
         ) -> None:
-            nonlocal change_index, profile, clock, sampling_start, next_sample
+            nonlocal change_index, profile, clock, auxiliary, sampling_start, next_sample
             unobserved_start = None
             while change_index < len(changes):
                 boundary, selected = changes[change_index]
@@ -223,6 +298,7 @@ def process(
                 profile = selected
                 common["profile_id"] = profile.profile_id
                 clock = Clock(profile.stop_after_s)
+                auxiliary = AuxiliarySignals()
                 sampling_start = next_sample = boundary
                 change_index += 1
             if covered_until < until:
@@ -231,6 +307,7 @@ def process(
                     unobserved_start = covered_until
                     close_interval(covered_until)
                     clock = Clock(profile.stop_after_s)
+                    auxiliary = AuxiliarySignals()
                 next_sample = until
             if unobserved_start is not None:
                 write_unobserved(unobserved_start, until, covered_until)
@@ -256,10 +333,11 @@ def process(
                 next_sample = sampling_start + next_tick / profile.fps
                 if next_sample <= inclusive_time:
                     next_sample = sampling_start + (next_tick + 1) / profile.fps
-            elif not pending or pending[-1].visible is frame.scoreboard_visible:
+            elif not pending or pending[-1].game.visible is frame.scoreboard_visible:
                 continue
             raw = "" if frame.scoreboard_visible is False else _read(frame.image.crop(profile.game_clock))
-            pending.append(Sample(t, raw, frame.scoreboard_visible))
+            fields = _read_auxiliary(frame.image, profile, frame.scoreboard_visible)
+            pending.append(_PendingFrame(Sample(t, raw, frame.scoreboard_visible), fields))
             if len(pending) == 3:
                 emit_sample()
         if start is not None and end is not None:
